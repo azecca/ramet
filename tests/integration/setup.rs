@@ -8,7 +8,7 @@ use ramet::app;
 use ramet::cli::Cli;
 use ramet::layout::DATA_IMAGE_SIZE;
 
-use crate::support::{Fixture, make_read_only};
+use crate::support::{Fixture, PROJECT, add_volume, make_read_only, write_file};
 
 const GIB: u64 = 1 << 30;
 
@@ -481,4 +481,148 @@ fn leaves_quotas_of_a_btrfs_of_its_own_to_the_user() {
 
     assert_eq!(setup(&fx), 0, "{}{}", fx.stdout(), fx.stderr());
     assert!(fx.root_commands().is_empty());
+}
+
+// ------------------------------------------------------- volume conversion
+
+/// A ready machine whose main env has a volume `pgdata` left a plain
+/// directory by an earlier ramet.
+fn with_plain_volume() -> Fixture {
+    let fx = Fixture::with_main_env();
+    fx.image_volume(10 * GIB, 10 * GIB, 10 * GIB, GIB);
+    fx.quotas(&[]);
+    let pgdata = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    write_file(&pgdata, "base/PG_VERSION", "16");
+    fx
+}
+
+fn volume(fx: &Fixture, name: &str) -> std::path::PathBuf {
+    fx.layout().volumes_dir(PROJECT, "main").join(name)
+}
+
+#[test]
+fn converts_the_plain_volumes_of_every_env() {
+    let fx = with_plain_volume();
+    add_volume(&volume(&fx, "cache"), &["blob"]);
+    // A checkpoint is read-only: its volumes stay as they are.
+    let checkpoint = fx.checkpoint_dir("main", "c1");
+    write_file(&checkpoint, "volumes/pgdata/PG_VERSION", "16");
+
+    assert_eq!(setup(&fx), 0, "{}{}", fx.stdout(), fx.stderr());
+    let dir = volume(&fx, "");
+    let at = |name: &str| dir.join(name).display().to_string();
+    // Whoever owns the env, even when root runs setup.
+    let owner = {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&dir).unwrap();
+        format!("{}:{}", meta.uid(), meta.gid())
+    };
+    assert_eq!(
+        root_lines(&fx),
+        [
+            format!("btrfs subvolume create {}", at(".ramet-new-pgdata")),
+            format!(
+                "cp -a --reflink=always -- {} {}",
+                at("pgdata"),
+                at(".ramet-new-pgdata/_data")
+            ),
+            format!("chown -- {owner} {}", at(".ramet-new-pgdata")),
+            format!("mv -- {} {}", at("pgdata"), at(".ramet-old-pgdata")),
+            format!("mv -- {} {}", at(".ramet-new-pgdata"), at("pgdata")),
+            format!("rm -rf -- {}", at(".ramet-old-pgdata")),
+        ]
+    );
+    assert!(fx.ctx().subvolumes().is_subvolume(&volume(&fx, "pgdata")));
+    assert!(volume(&fx, "pgdata/_data/base/PG_VERSION").exists());
+    assert!(!volume(&fx, ".ramet-new-pgdata").exists());
+    assert!(!volume(&fx, ".ramet-old-pgdata").exists());
+    assert!(volume(&fx, "cache/_data/blob").exists());
+    assert!(checkpoint.join("volumes/pgdata/PG_VERSION").exists());
+    // Docker's record would keep naming the plain directory.
+    assert!(
+        fx.runner.argvs().contains(
+            &["docker", "volume", "rm", "demo-main_pgdata"]
+                .map(str::to_owned)
+                .to_vec()
+        )
+    );
+    assert!(
+        fx.stdout().contains("1 volume(s) converted"),
+        "{}",
+        fx.stdout()
+    );
+
+    // Once converted, a second setup has nothing left to do.
+    let before = fx.root_commands().len();
+    assert_eq!(setup(&fx), 0);
+    assert_eq!(fx.root_commands().len(), before);
+}
+
+#[test]
+fn an_env_with_containers_is_left_for_later() {
+    let fx = with_plain_volume();
+    fx.runner.handle(|cmd| {
+        let argv = cmd.argv();
+        (argv[..2] == ["docker", "ps"]
+            && argv.contains(&"label=com.docker.compose.project=demo-main".to_owned()))
+        .then(|| ramet::process::Output::success_with("f00d\n"))
+    });
+    assert_eq!(setup(&fx), 1);
+    assert!(root_lines(&fx).is_empty());
+    assert!(volume(&fx, "pgdata/base/PG_VERSION").exists());
+    let out = fx.stdout();
+    assert!(
+        out.contains(&format!("`ramet compose down` in {}", fx.clone.display())),
+        "{out}"
+    );
+    assert!(
+        !fx.runner
+            .argvs()
+            .iter()
+            .any(|argv| argv[..2] == ["docker", "volume"]),
+        "its records stay"
+    );
+}
+
+#[test]
+fn a_copy_cut_short_starts_over() {
+    let fx = with_plain_volume();
+    add_volume(&volume(&fx, ".ramet-new-pgdata"), &["half"]);
+    assert_eq!(setup(&fx), 0, "{}{}", fx.stdout(), fx.stderr());
+    assert_eq!(
+        root_lines(&fx)[0],
+        format!(
+            "btrfs subvolume delete {}",
+            volume(&fx, ".ramet-new-pgdata").display()
+        )
+    );
+    assert!(volume(&fx, "pgdata/_data/base/PG_VERSION").exists());
+    assert!(!volume(&fx, "pgdata/_data/half").exists());
+}
+
+#[test]
+fn a_conversion_cut_short_after_the_copy_is_completed() {
+    let fx = with_plain_volume();
+    std::fs::rename(volume(&fx, "pgdata"), volume(&fx, ".ramet-old-pgdata")).unwrap();
+    add_volume(&volume(&fx, ".ramet-new-pgdata"), &["PG_VERSION"]);
+    assert_eq!(setup(&fx), 0, "{}{}", fx.stdout(), fx.stderr());
+    let at = |name: &str| volume(&fx, name).display().to_string();
+    assert_eq!(
+        root_lines(&fx),
+        [
+            format!("mv -- {} {}", at(".ramet-new-pgdata"), at("pgdata")),
+            format!("rm -rf -- {}", at(".ramet-old-pgdata")),
+        ]
+    );
+    assert!(volume(&fx, "pgdata/_data/PG_VERSION").exists());
+}
+
+#[test]
+fn a_plain_directory_beside_an_unknown_leftover_is_left_alone() {
+    // Not a state a conversion leaves: the leftover may be someone's data.
+    let fx = with_plain_volume();
+    write_file(&volume(&fx, ".ramet-old-pgdata"), "precious", "x");
+    assert_eq!(setup(&fx), 0);
+    assert!(root_lines(&fx).is_empty());
+    assert!(volume(&fx, ".ramet-old-pgdata/precious").exists());
 }

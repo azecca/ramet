@@ -1,4 +1,5 @@
-//! Docker volumes, as `ramet init` finds and copies them.
+//! Docker volumes, as `ramet init` finds and copies them and `ramet setup`
+//! converts them.
 
 use std::path::Path;
 
@@ -24,6 +25,27 @@ impl<'a> Docker<'a> {
         self.runner
             .run_unchecked(&Cmd::new("docker").args(["volume", "inspect", name]))
             .success()
+    }
+
+    /// Removes docker's record of the volume `name`, if it is not in use.
+    ///
+    /// For one of ramet's bind volumes, that is all it removes: the data is
+    /// in the directory it names, and stays there.
+    pub fn remove_volume(&self, name: &str) {
+        self.runner
+            .run_unchecked(&Cmd::new("docker").args(["volume", "rm", name]));
+    }
+
+    /// Whether the compose project `project` has containers, running or not.
+    ///
+    /// Answers true when docker cannot tell: the caller is about to change
+    /// what those containers would mount.
+    pub fn has_containers(&self, project: &str) -> bool {
+        let label = format!("label=com.docker.compose.project={project}");
+        let output = self
+            .runner
+            .run_unchecked(&Cmd::new("docker").args(["ps", "-a", "-q", "--filter", &label]));
+        !output.success() || !output.stdout.trim().is_empty()
     }
 
     /// Names of every docker volume on the machine.

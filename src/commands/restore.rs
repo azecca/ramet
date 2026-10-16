@@ -105,9 +105,13 @@ pub fn run(ctx: &Context, args: &Args) -> Result<Outcome> {
 
     env.regenerate(ctx, &[])?;
     let stack = env.stack(layout);
+    // `-v` only removes docker's records of the volumes; their data is in the
+    // subvolume. The checkpoint may hold a volume in the other form (a plain
+    // directory from an earlier ramet, or a subvolume), and compose would
+    // keep mounting the directory a record names.
     let stopped = ctx
         .runner()
-        .run_checked(&stack.command(["down", "--remove-orphans"]));
+        .run_checked(&stack.command(["down", "-v", "--remove-orphans"]));
     if let Err(err) = stopped {
         let _ = subvolumes.delete(&env.project, &incoming);
         return Err(err);

@@ -12,21 +12,30 @@
 //! mount options (measured), hence its place here. Neither can btrfs quotas
 //! be turned on, which let `ramet df` measure every env exactly: setup turns
 //! them on for ramet's image.
+//!
+//! Setup also converts the volumes an earlier ramet made plain directories
+//! into subvolumes, the only form `ramet compose down -v` can empty: their
+//! files belong to the containers' uids, and only root can move them.
 
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Display;
 use std::fs;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::commands::{Outcome, prerequisites};
 use crate::context::Context;
+use crate::env::inventory;
 use crate::error::{Error, Result};
-use crate::layout::{DATA_IMAGE_SIZE, FSTAB, GIB, LOW_SPACE_THRESHOLD};
+use crate::layout::{
+    DATA_IMAGE_SIZE, FSTAB, GIB, LOW_SPACE_THRESHOLD, VOLUME_DATA_DIR, VOLUMES_DIR,
+};
 use crate::process::{Cmd, RunnerExt, shell_quote};
 use crate::storage::Quotas;
 use crate::storage::volume::{ImageGeometry, missing_fstab_options, missing_source_file};
 use crate::ui::Ui;
-use crate::util::fs::{allocated_bytes, tilde};
+use crate::util::fs::{allocated_bytes, is_present, resolve, sorted_entries, tilde};
 use crate::util::size::{human_bytes, parse_size, size_argument};
 
 /// Arguments of `ramet setup`.
@@ -46,6 +55,12 @@ const LABEL_WIDTH: usize = 14;
 
 /// Indentation of the lines shown under a step's details.
 const DETAIL_INDENT: usize = 2 + 2 + LABEL_WIDTH + 1;
+
+/// Prefix of the subvolume a volume is copied into while it is converted.
+const CONVERTING_PREFIX: &str = ".ramet-new-";
+
+/// Prefix of the directory a converted volume leaves until it is removed.
+const CONVERTED_PREFIX: &str = ".ramet-old-";
 
 /// The comment written above the fstab line, for whoever reads the file next.
 const FSTAB_COMMENT: &str = "# ramet data volume: mounted on demand by its user, never at boot";
@@ -69,6 +84,10 @@ pub fn run(ctx: &Context, args: &Args) -> Result<Outcome> {
         return Ok(Outcome::Exit(1));
     }
     if !ensure_quotas(ctx, &out)? {
+        out.ui.blank();
+        return Ok(Outcome::Exit(1));
+    }
+    if !convert_volumes(ctx, &out)? {
         out.ui.blank();
         return Ok(Outcome::Exit(1));
     }
@@ -130,7 +149,7 @@ fn prepare_volume(ctx: &Context, out: &Steps<'_>, size: u64) -> Result<bool> {
     let mounted = volume.mounted_filesystem();
     if mounted.is_empty() {
         let privileged = prepare_mount(ctx, out)?;
-        if !run_as_root(ctx, out, "system", None, &privileged)? {
+        if !run_as_root(ctx, out, "system", None, &privileged, None)? {
             return Ok(false);
         }
         if volume.fstab_mounts_the_image(&volume.fstab_source()) {
@@ -152,7 +171,7 @@ fn prepare_volume(ctx: &Context, out: &Steps<'_>, size: u64) -> Result<bool> {
                 uid: ctx.host().effective_uid(),
                 gid: ctx.host().effective_gid(),
             };
-            if !run_as_root(ctx, out, "system", None, &[hand_over])? {
+            if !run_as_root(ctx, out, "system", None, &[hand_over], None)? {
                 return Ok(false);
             }
             volume.mount_if_needed().map(|_| true)
@@ -285,7 +304,7 @@ fn resize_volume(ctx: &Context, out: &Steps<'_>, size: u64) -> Result<bool> {
         human_bytes(Some(geometry.filesystem)),
         human_bytes(Some(size))
     );
-    if !run_as_root(ctx, out, "resize", Some(&intro), &steps)? {
+    if !run_as_root(ctx, out, "resize", Some(&intro), &steps, None)? {
         return Ok(false);
     }
     let image_dir = ctx.layout().data_image().parent().unwrap_or(Path::new("/"));
@@ -334,6 +353,7 @@ fn ensure_quotas(ctx: &Context, out: &Steps<'_>) -> Result<bool> {
         "quotas",
         Some("exact sizes for `ramet df`"),
         &steps,
+        None,
     )
 }
 
@@ -369,14 +389,16 @@ fn resize_steps(geometry: &ImageGeometry, size: u64, image: &Path, root: &Path) 
 }
 
 /// Shows `steps` on a line labelled `label`, after `intro` when there is
-/// one, then runs them as root. Returns false when running them is not
-/// possible and the user has to do it by hand.
+/// one, then runs them as root and reports their outcomes, or `summary` in
+/// their place. Returns false when running them is not possible and the user
+/// has to do it by hand.
 fn run_as_root(
     ctx: &Context,
     out: &Steps<'_>,
     label: &str,
     intro: Option<&str>,
     steps: &[RootStep],
+    summary: Option<String>,
 ) -> Result<bool> {
     let intro = intro.map(|intro| format!("{intro}; ")).unwrap_or_default();
     if steps.is_empty() {
@@ -408,9 +430,152 @@ fn run_as_root(
         ctx.runner()
             .run_checked(&step.command(|name| host.system_program(name), through_sudo)?)?;
     }
-    let done: Vec<String> = steps.iter().map(RootStep::outcome).collect();
-    out.done(label, done.join(", "));
+    let done = summary.unwrap_or_else(|| {
+        let outcomes: Vec<String> = steps.iter().map(RootStep::outcome).collect();
+        outcomes.join(", ")
+    });
+    out.done(label, done);
     Ok(true)
+}
+
+/// Converts the volumes of every env that are still plain directories into
+/// subvolumes. Returns false when some could not be.
+///
+/// The data is copied with `--reflink`: the copy shares the original's
+/// blocks and takes no room. A conversion cut short is completed by the next
+/// setup. Checkpoints are left as they are: they are read-only, and a
+/// restore brings their volumes back as plain directories.
+fn convert_volumes(ctx: &Context, out: &Steps<'_>) -> Result<bool> {
+    let mut steps = Vec::new();
+    let mut converted = 0;
+    let mut busy = Vec::new();
+    for project in inventory::scan(ctx) {
+        for env in project
+            .subvolumes
+            .iter()
+            .filter(|s| s.checkpoint_of.is_none())
+        {
+            let volumes_dir = env.path.join(VOLUMES_DIR);
+            let plans = conversions(ctx, &volumes_dir);
+            if plans.is_empty() {
+                continue;
+            }
+            // Containers keep mounting what docker's records of the volumes
+            // name; the records go, and are only recreated with the stack.
+            let compose_project = format!("{}-{}", project.name, env.name);
+            if ctx.docker().has_containers(&compose_project) {
+                busy.push((env.name.clone(), env.worktree.clone()));
+                continue;
+            }
+            for (volume, plan) in plans {
+                ctx.docker()
+                    .remove_volume(&format!("{compose_project}_{volume}"));
+                steps.extend(plan);
+                converted += 1;
+            }
+        }
+    }
+    let summary = format!("{converted} volume(s) converted");
+    if !run_as_root(
+        ctx,
+        out,
+        "volumes",
+        Some("plain directories from an earlier ramet, which `ramet compose down -v` cannot empty"),
+        &steps,
+        Some(summary),
+    )? {
+        return Ok(false);
+    }
+    if busy.is_empty() {
+        return Ok(true);
+    }
+    out.failed(
+        "volumes",
+        "to convert once these stacks are down, containers included:",
+    );
+    for (env, worktree) in &busy {
+        let place = worktree
+            .as_deref()
+            .map_or_else(|| env.clone(), |worktree| out.path(worktree));
+        out.detail(format!("`ramet compose down` in {place}"));
+    }
+    out.detail("then run `ramet setup` again.");
+    Ok(false)
+}
+
+/// What converts each volume of `volumes_dir` that needs it, by name.
+///
+/// The volume is copied into a subvolume beside it, which takes its place
+/// once complete; the plain directory is removed last. Each state a
+/// conversion cut short leaves picks up where it stopped.
+fn conversions(ctx: &Context, volumes_dir: &Path) -> Vec<(String, Vec<RootStep>)> {
+    let subvolumes = ctx.subvolumes();
+    let is_plain =
+        |path: &Path| path.is_dir() && !path.is_symlink() && !subvolumes.is_subvolume(path);
+    let names: BTreeSet<String> = sorted_entries(volumes_dir)
+        .iter()
+        .filter_map(|path| path.file_name())
+        .map(|name| name.to_string_lossy())
+        .map(|name| {
+            name.strip_prefix(CONVERTING_PREFIX)
+                .or_else(|| name.strip_prefix(CONVERTED_PREFIX))
+                .unwrap_or(&name)
+                .to_owned()
+        })
+        .filter(|name| !name.starts_with('.'))
+        .collect();
+    // The subvolume goes to whoever owns the env: the user, even when root
+    // runs setup.
+    let Ok(owner) = fs::metadata(volumes_dir) else {
+        return Vec::new();
+    };
+    let (uid, gid) = (owner.uid(), owner.gid());
+    names
+        .into_iter()
+        .filter_map(|name| {
+            let volume = volumes_dir.join(&name);
+            let copy = volumes_dir.join(format!("{CONVERTING_PREFIX}{name}"));
+            let old = volumes_dir.join(format!("{CONVERTED_PREFIX}{name}"));
+            let mut steps = Vec::new();
+            if is_plain(&volume) {
+                if is_present(&old) {
+                    // Not a state a conversion leaves: someone's, to look at.
+                    return None;
+                }
+                if is_present(&copy) {
+                    steps.push(RootStep::DeleteSubvolume(copy.clone()));
+                }
+                steps.extend([
+                    RootStep::CreateSubvolume(copy.clone()),
+                    RootStep::CopyTree {
+                        from: volume.clone(),
+                        to: copy.join(VOLUME_DATA_DIR),
+                    },
+                    RootStep::HandOver {
+                        root: copy.clone(),
+                        uid,
+                        gid,
+                    },
+                    RootStep::Rename {
+                        from: volume.clone(),
+                        to: old.clone(),
+                    },
+                ]);
+            }
+            if is_plain(&volume) || (!is_present(&volume) && subvolumes.is_subvolume(&copy)) {
+                steps.push(RootStep::Rename {
+                    from: copy,
+                    to: volume.clone(),
+                });
+            }
+            // Only once the subvolume is in place: until then, the plain
+            // directory may be the only copy of the data.
+            if !steps.is_empty() || (subvolumes.is_subvolume(&volume) && is_present(&old)) {
+                steps.push(RootStep::RemoveTree(old));
+            }
+            (!steps.is_empty()).then_some((name, steps))
+        })
+        .collect()
 }
 
 /// Reports the usable data volume.
@@ -485,6 +650,26 @@ enum RootStep {
     EnableQuotas(PathBuf),
     /// Count btrfs quotas again, and wait for the count to finish.
     RescanQuotas(PathBuf),
+    /// Create a subvolume, for a volume being converted.
+    CreateSubvolume(PathBuf),
+    /// Delete the subvolume of a conversion cut short.
+    DeleteSubvolume(PathBuf),
+    /// Copy a volume's tree, owners and modes kept, sharing its blocks.
+    CopyTree {
+        /// The volume.
+        from: PathBuf,
+        /// Where its copy goes.
+        to: PathBuf,
+    },
+    /// Rename a volume, or its copy.
+    Rename {
+        /// The current name.
+        from: PathBuf,
+        /// The new one.
+        to: PathBuf,
+    },
+    /// Remove the plain directory a converted volume left.
+    RemoveTree(PathBuf),
 }
 
 impl RootStep {
@@ -525,6 +710,13 @@ impl RootStep {
             Self::ReloadDevice(device) => ("losetup", os(&[&"-c", device])),
             Self::EnableQuotas(root) => ("btrfs", os(&[&"quota", &"enable", root])),
             Self::RescanQuotas(root) => ("btrfs", os(&[&"quota", &"rescan", &"-w", root])),
+            Self::CreateSubvolume(path) => ("btrfs", os(&[&"subvolume", &"create", path])),
+            Self::DeleteSubvolume(path) => ("btrfs", os(&[&"subvolume", &"delete", path])),
+            Self::CopyTree { from, to } => {
+                ("cp", os(&[&"-a", &"--reflink=always", &"--", from, to]))
+            }
+            Self::Rename { from, to } => ("mv", os(&[&"--", from, to])),
+            Self::RemoveTree(path) => ("rm", os(&[&"-rf", &"--", path])),
         }
     }
 
@@ -559,6 +751,9 @@ impl RootStep {
     /// at the end: before cutting, btrfs must already be no larger, which the
     /// failure of `btrfs filesystem resize` would otherwise not guarantee.
     fn check(&self, ctx: &Context) -> Result<()> {
+        if let Self::RemoveTree(path) | Self::DeleteSubvolume(path) = self {
+            return check_conversion_leftover(ctx, path);
+        }
         let Self::ResizeImage { size, .. } = self else {
             return Ok(());
         };
@@ -606,8 +801,34 @@ impl RootStep {
             Self::ReloadDevice(device) => format!("{device} reloaded"),
             Self::EnableQuotas(_) => "quotas on".to_owned(),
             Self::RescanQuotas(_) => "counted".to_owned(),
+            Self::CreateSubvolume(path) => format!("{} created", path.display()),
+            Self::DeleteSubvolume(path) | Self::RemoveTree(path) => {
+                format!("{} removed", path.display())
+            }
+            Self::CopyTree { to, .. } => format!("{} copied", to.display()),
+            Self::Rename { to, .. } => format!("{} in place", to.display()),
         }
     }
+}
+
+/// Refuses to remove, as root, anything but what a volume's conversion left
+/// beside it: `<root>/<project>/<env>/volumes/.ramet-…`.
+fn check_conversion_leftover(ctx: &Context, path: &Path) -> Result<()> {
+    let root = resolve(ctx.layout().root());
+    let target = resolve(path);
+    let name = target.file_name().unwrap_or_default().to_string_lossy();
+    let in_volumes = target.parent().and_then(Path::file_name) == Some(VOLUMES_DIR.as_ref());
+    let depth = target
+        .strip_prefix(&root)
+        .map(|relative| relative.components().count());
+    let leftover = name.starts_with(CONVERTING_PREFIX) || name.starts_with(CONVERTED_PREFIX);
+    if in_volumes && depth == Ok(4) && leftover {
+        return Ok(());
+    }
+    Err(Error::DeletionRefused {
+        path: target,
+        reason: crate::error::DeletionRefusal::NotVolume,
+    })
 }
 
 /// Prints the steps of the setup as aligned lines.

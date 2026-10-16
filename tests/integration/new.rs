@@ -5,7 +5,7 @@ use ramet::error::{Error, Result};
 use serde_json::json;
 use std::assert_matches;
 
-use crate::support::{Fixture, PROJECT, git, write_file, write_settings};
+use crate::support::{Fixture, PROJECT, add_volume, git, write_file, write_settings};
 
 pub(crate) fn create(
     fx: &Fixture,
@@ -435,4 +435,28 @@ fn the_source_is_thawed_even_when_the_snapshot_fails() {
         "{verbs:?}"
     );
     assert!(!fx.base.join("app.wt/feat-a").exists());
+}
+
+#[test]
+fn the_new_env_gets_a_copy_of_each_volume() {
+    let fx = Fixture::with_main_env();
+    let source = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    add_volume(&source, &["PG_VERSION"]);
+    create(&fx, "feat-a", |_| {}).unwrap();
+    let copy = fx.layout().volumes_dir(PROJECT, "feat-a").join("pgdata");
+    assert!(copy.join("_data/PG_VERSION").exists());
+    assert!(fx.ctx().subvolumes().is_subvolume(&copy));
+    assert!(!fx.btrfs.is_read_only(&copy));
+}
+
+#[test]
+fn a_volume_left_a_plain_directory_is_copied_with_the_env() {
+    // An earlier ramet made them so: the env's snapshot holds them whole.
+    let fx = Fixture::with_main_env();
+    let source = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    write_file(&source, "PG_VERSION", "16");
+    create(&fx, "feat-a", |_| {}).unwrap();
+    let copy = fx.layout().volumes_dir(PROJECT, "feat-a").join("pgdata");
+    assert!(copy.join("PG_VERSION").exists());
+    assert!(!fx.ctx().subvolumes().is_subvolume(&copy));
 }

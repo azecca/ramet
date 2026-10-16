@@ -72,6 +72,11 @@ and when you resize the volume; every other command refuses to run under
 
 Running the installer of a newer release, or `./install.sh` in an updated
 clone, updates ramet; `ramet setup` skips whatever is already in place.
+Earlier versions kept each volume as a plain directory, which only root
+can empty: `ramet setup` converts them, through sudo, in every env whose stack
+is down (`ramet compose down`). The copy shares the original's blocks
+(`cp --reflink`) and takes no extra room. Checkpoints keep their volumes as
+they are; `ramet doctor` names the volumes left to convert.
 `ramet doctor` checks the whole installation at any time.
 
 ## Commands
@@ -104,6 +109,11 @@ psql`. ramet adds the env's project name and generated configuration, so each
 command reaches the env's own stack. Keeping them apart means no ramet command
 hides a compose one: `ramet rm` removes an env, `ramet compose rm` removes
 stopped containers. For a shorter form, `alias rc='ramet compose'`.
+
+`ramet compose down -v` empties the env's named volumes, as `docker compose
+down -v` would without ramet: each volume is a btrfs subvolume of its own,
+deleted and created again empty. Its checkpoints keep their copy, and so do
+the other envs.
 
 The env of the main clone is named after the repository's default branch
 (`main`, `master`…), whatever branch is checked out when `ramet init` runs: if

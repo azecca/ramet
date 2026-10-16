@@ -11,6 +11,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::storage::btrfs::volume_subvolumes;
 use crate::storage::{Btrfs, Usage};
 
 /// The state of btrfs quotas on the data volume.
@@ -91,10 +92,27 @@ impl<'a> Sizes<'a> {
         self.qgroups.is_some()
     }
 
-    /// What the subvolume at `path` holds, and holds alone.
+    /// What the env or checkpoint subvolume at `path` holds, and holds
+    /// alone, its volumes included.
+    ///
+    /// Each volume has its own quota group; `btrfs filesystem du` walks
+    /// into them by itself (measured).
     pub fn subvolume(&self, path: &Path) -> Usage {
-        self.quota_group(path)
-            .unwrap_or_else(|| self.btrfs.usage(path))
+        let mut parts = vec![path.to_owned()];
+        if self.exact() {
+            parts.extend(volume_subvolumes(self.btrfs, path));
+        }
+        let groups: Option<Vec<Usage>> = parts.iter().map(|part| self.quota_group(part)).collect();
+        let Some(groups) = groups else {
+            return self.btrfs.usage(path);
+        };
+        let sum = |field: fn(&Usage) -> Option<u64>| groups.iter().map(field).sum::<Option<u64>>();
+        Usage {
+            referenced_bytes: sum(|usage| usage.referenced_bytes),
+            exclusive_bytes: sum(|usage| usage.exclusive_bytes),
+            shared_bytes: None,
+            partial: false,
+        }
     }
 
     fn quota_group(&self, path: &Path) -> Option<Usage> {
@@ -178,6 +196,9 @@ mod tests {
         fn delete_subvolume(&self, _: &Path) -> crate::error::Result<()> {
             unreachable!()
         }
+        fn set_read_only(&self, _: &Path, _: bool) -> crate::error::Result<()> {
+            unreachable!()
+        }
         fn is_subvolume(&self, _: &Path) -> bool {
             true
         }
@@ -257,5 +278,59 @@ mod tests {
             sizes.subvolume(Path::new("/srv/ramet/demo/main")),
             usage(49_164_288, 1_163_264)
         );
+    }
+
+    /// Gives each directory the subvolume id written in its `id` file.
+    struct IdsFromFiles;
+
+    impl Btrfs for IdsFromFiles {
+        fn create_subvolume(&self, _: &Path) -> crate::error::Result<()> {
+            unreachable!()
+        }
+        fn snapshot(&self, _: &Path, _: &Path, _: bool) -> crate::error::Result<()> {
+            unreachable!()
+        }
+        fn delete_subvolume(&self, _: &Path) -> crate::error::Result<()> {
+            unreachable!()
+        }
+        fn set_read_only(&self, _: &Path, _: bool) -> crate::error::Result<()> {
+            unreachable!()
+        }
+        fn is_subvolume(&self, path: &Path) -> bool {
+            path.join("id").is_file()
+        }
+        fn usage(&self, _: &Path) -> Usage {
+            Usage::default()
+        }
+        fn subvolume_id(&self, path: &Path) -> Option<u64> {
+            fs::read_to_string(path.join("id"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()
+        }
+    }
+
+    #[test]
+    fn an_env_counts_the_quota_groups_of_its_volumes() {
+        let sysfs = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let env = data.path().join("main");
+        for (dir, id, referenced, exclusive) in [
+            (env.clone(), 256, 1000, 10),
+            (env.join("volumes/pgdata"), 257, 5000, 400),
+        ] {
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("id"), id.to_string()).unwrap();
+            let group = sysfs.path().join(format!("0_{id}"));
+            fs::create_dir_all(&group).unwrap();
+            fs::write(group.join("referenced"), referenced.to_string()).unwrap();
+            fs::write(group.join("exclusive"), exclusive.to_string()).unwrap();
+        }
+        let sizes = Sizes {
+            btrfs: &IdsFromFiles,
+            qgroups: Some(sysfs.path().to_owned()),
+        };
+        assert_eq!(sizes.subvolume(&env), usage(6000, 410));
     }
 }

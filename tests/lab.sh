@@ -11,6 +11,7 @@
 #   tests/lab.sh run      compile ramet, l'installe avec install.sh (qui lance
 #                         ramet setup), redimensionne le volume, puis doctor +
 #                         scénario (ses options vont au scénario : run --upto 3)
+#                         + conversion d'un volume d'une version antérieure
 #   tests/lab.sh shell    ouvre un shell dans le banc
 #   tests/lab.sh down     supprime le banc
 #
@@ -67,7 +68,9 @@ cmd_up() {
 
   info "installation des prérequis"
   # `sudo` n'est volontairement pas installé : ramet ne doit jamais en avoir besoin.
-  dans 'apk add --no-cache python3 git btrfs-progs curl bash util-linux' >/dev/null 2>&1
+  # coreutils : le cp de busybox ignore --reflink, dont setup se sert pour
+  # convertir les volumes d'une version antérieure.
+  dans 'apk add --no-cache python3 git btrfs-progs curl bash util-linux coreutils' >/dev/null 2>&1
   dans 'adduser -D -u 1000 dev 2>/dev/null; chown root:dev /var/run/docker.sock && chmod 660 /var/run/docker.sock'
 
   info "création d'un périphérique loop dans le conteneur"
@@ -129,10 +132,7 @@ cmd_install() {
   fi
   echo "$out"
   info "étapes root jouées par l'administrateur du banc, telles que setup les affiche"
-  local etapes
-  etapes=$(echo "$out" | sed -n '/As root, run:/,/run the same `ramet setup` again/p' | sed '1d;$d' | sed 's/^ *//')
-  [ -n "$etapes" ] || die "setup n'a affiché aucune commande root"
-  echo "$etapes" | docker exec -i "$LAB" sh -e || die "les commandes root affichées par setup échouent"
+  etapes_root "$out"
   en_dev "$BIN setup" >/dev/null 2>&1 || en_root "$BIN setup" >/dev/null || die "ramet setup échoue en root"
   en_dev "$BIN setup" || die "ramet setup échoue encore après les étapes root"
 }
@@ -172,6 +172,67 @@ $out"
   en_dev "rm -r $MNT/lab"
 }
 
+# Les étapes root qu'affiche un setup sans sudo, jouées par l'administrateur
+# du banc. Échoue si setup n'en affiche aucune.
+etapes_root() { # <sortie de setup>
+  local etapes
+  etapes=$(echo "$1" | sed -n '/As root, run:/,/run the same `ramet setup` again/p' | sed '1d;$d' | sed 's/^ *//')
+  [ -n "$etapes" ] || die "setup n'a affiché aucune commande root :
+$1"
+  echo "$etapes" | sed 's/^/     /'
+  echo "$etapes" | docker exec -i "$LAB" sh -e || die "les commandes root affichées par setup échouent"
+}
+
+# Un volume tel qu'une version antérieure de ramet le laissait (un dossier
+# simple, que seul root peut vider) : `down -v` le signale, `ramet setup` le
+# convertit, données comprises, et `down -v` le vide ensuite. Rejoue le
+# projet d'exemple, que le scénario a rendu à docker compose.
+cmd_conversion() {
+  info "conversion d'un volume d'une version antérieure de ramet"
+  local P=/work/ramet/tests/.tmp/example V=$MNT/example/main/volumes
+  local psql="$BIN compose exec -T db psql -U postgres -d example -Atc"
+  en_dev "cd $P && $BIN init" >/dev/null 2>&1 || die "ramet init échoue"
+  en_dev "cd $P && $BIN compose down" >/dev/null 2>&1
+  # Ce que laissait une version antérieure : un dossier simple, nommé tel quel
+  # par l'objet volume de docker.
+  en_root "cd $V && cp -a --reflink=always pgdata/_data .ancien && btrfs subvolume delete pgdata >/dev/null && mv .ancien pgdata"
+  en_dev "docker volume rm example-main_pgdata" >/dev/null
+  en_dev "cd $P && $BIN compose up -d --wait" >/dev/null 2>&1 || die "la stack ne démarre pas sur l'ancien volume"
+  [ "$(en_dev "docker volume inspect example-main_pgdata --format '{{.Options.device}}'")" = "$V/pgdata" ] \
+    || die "l'ancien volume n'est pas monté tel quel"
+  ok "ancien volume en place, monté tel quel"
+
+  en_dev "cd $P && $BIN compose down -v" >/dev/null 2>&1 && die "down -v aurait dû signaler l'ancien volume"
+  en_dev "cd $P && $BIN doctor" | grep -q "ramet setup. converts them" || die "doctor ne signale pas l'ancien volume"
+  ok "down -v le signale au lieu de le croire vidé, doctor aussi"
+
+  local out
+  out=$(en_dev "$BIN setup" 2>&1) && die "sans sudo, setup aurait dû afficher la conversion"
+  echo "$out" | grep -q "1 volume\|reflink" || die "setup n'annonce pas la conversion :
+$out"
+  etapes_root "$out"
+  en_dev "$BIN setup" >/dev/null || die "ramet setup échoue encore après la conversion"
+  [ "$(en_dev "stat -c %i $V/pgdata")" = 256 ] || die "pgdata n'est pas devenu un sous-volume"
+  [ "$(en_dev "stat -c %U $V/pgdata")" = dev ] || die "le sous-volume de pgdata n'est pas à dev"
+  en_dev "ls -A $V" | grep -q '^\.ramet-' && die "la conversion laisse des restes"
+  ok "pgdata converti en sous-volume, à dev, sans reste"
+
+  en_dev "cd $P && $BIN compose up -d --wait" >/dev/null 2>&1 || die "la stack ne démarre pas après la conversion"
+  local i
+  for i in $(seq 1 60); do en_dev "cd $P && $psql 'select 1'" >/dev/null 2>&1 && break; sleep 1; done
+  [ "$(en_dev "cd $P && $psql \"select count(*) from notes where txt='r1-classique'\"")" = 1 ] \
+    || die "les données ne survivent pas à la conversion"
+  ok "les données survivent à la conversion"
+
+  en_dev "cd $P && $BIN compose down -v" >/dev/null 2>&1 || die "down -v échoue après la conversion"
+  en_dev "cd $P && $BIN compose up -d --wait" >/dev/null 2>&1
+  for i in $(seq 1 60); do en_dev "cd $P && $psql 'select 1'" >/dev/null 2>&1 && break; sleep 1; done
+  [ "$(en_dev "cd $P && $psql \"select count(*) from pg_tables where tablename='notes'\"")" = 0 ] \
+    || die "down -v n'a pas vidé le volume converti"
+  ok "down -v vide le volume converti"
+  en_dev "cd $P && $BIN deinit --yes" >/dev/null 2>&1 || die "deinit échoue"
+}
+
 cmd_run() {
   cmd_sync
   cmd_build
@@ -185,6 +246,11 @@ cmd_run() {
   echo
   info "scénario d'intégration"
   en_dev "cd /work/ramet && RAMET_BIN=$BIN tests/scenario.sh $*"
+  # Le scénario complet seulement : la conversion reprend là où il finit.
+  if [ $# -eq 0 ]; then
+    echo
+    cmd_conversion
+  fi
 }
 
 cmd_shell()  { vivant || die "banc éteint"; docker exec -it "$LAB" sh -c 'cd /work/ramet 2>/dev/null; exec sh'; }

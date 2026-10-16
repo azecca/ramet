@@ -241,13 +241,64 @@ pub(crate) struct BtrfsLog {
     pub(crate) fail_snapshots: bool,
     /// Makes every deletion fail, as an interruption would leave it.
     pub(crate) fail_deletes: bool,
+    /// Read-only subvolumes.
+    pub(crate) read_only: BTreeSet<PathBuf>,
 }
 
 /// A faithful btrfs double: a snapshot really copies, a deletion really
 /// deletes, and every directory counts as a subvolume. Without that, a stale
 /// env.json could survive a restore without any test noticing.
+///
+/// Except in a `volumes` directory, where only volumes created or
+/// snapshotted as subvolumes are, marked by a file that follows them when
+/// they are renamed. There, it behaves as btrfs does with nested subvolumes:
+/// a snapshot holds an empty directory in their place, a subvolume still
+/// holding one cannot be deleted, and nothing changes in a read-only one.
 #[derive(Clone, Default)]
 pub(crate) struct FakeBtrfs(pub Rc<RefCell<BtrfsLog>>);
+
+impl FakeBtrfs {
+    /// Whether `path` is a subvolume the fake knows as read-only.
+    pub(crate) fn is_read_only(&self, path: &Path) -> bool {
+        self.0.borrow().read_only.contains(path)
+    }
+
+    fn refuse_in_read_only(&self, path: &Path, command: &str) -> Result<()> {
+        let log = self.0.borrow();
+        if path
+            .ancestors()
+            .skip(1)
+            .any(|dir| log.read_only.contains(dir))
+        {
+            return Err(ramet::error::Error::CommandFailed {
+                command: command.to_owned(),
+                detail: "Read-only file system".to_owned(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Makes `path`, in an env's `volumes` directory, a volume subvolume of
+/// [`FakeBtrfs`] holding `files` in its `_data` directory.
+pub(crate) fn add_volume(path: &Path, files: &[&str]) {
+    fs::create_dir_all(path.join("_data")).unwrap();
+    for file in files {
+        fs::write(path.join("_data").join(file), "data").unwrap();
+    }
+    fs::write(path.join(VOLUME_MARK), "").unwrap();
+}
+
+/// Marks a volume subvolume of [`FakeBtrfs`].
+const VOLUME_MARK: &str = ".fake-subvolume";
+
+fn in_volumes_dir(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name) == Some("volumes".as_ref())
+}
+
+fn is_volume_subvolume(path: &Path) -> bool {
+    in_volumes_dir(path) && path.join(VOLUME_MARK).is_file()
+}
 
 fn name_of(path: &Path) -> String {
     path.file_name()
@@ -256,12 +307,16 @@ fn name_of(path: &Path) -> String {
         .into_owned()
 }
 
+/// Copies `from` to `to`, leaving an empty directory in place of the volume
+/// subvolumes it holds.
 fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
         let target = to.join(entry.file_name());
-        if entry.file_type()?.is_dir() {
+        if is_volume_subvolume(&entry.path()) {
+            fs::create_dir(&target)?;
+        } else if entry.file_type()?.is_dir() {
             copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
@@ -272,7 +327,13 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
 
 impl Btrfs for FakeBtrfs {
     fn create_subvolume(&self, path: &Path) -> Result<()> {
-        fs::create_dir_all(path).map_err(|source| ramet::error::Error::io(path, source))
+        self.refuse_in_read_only(path, "btrfs subvolume create")?;
+        fs::create_dir_all(path).map_err(|source| ramet::error::Error::io(path, source))?;
+        if in_volumes_dir(path) {
+            let mark = path.join(VOLUME_MARK);
+            fs::write(&mark, "").map_err(|source| ramet::error::Error::io(&mark, source))?;
+        }
+        Ok(())
     }
 
     fn snapshot(&self, source: &Path, destination: &Path, read_only: bool) -> Result<()> {
@@ -282,11 +343,15 @@ impl Btrfs for FakeBtrfs {
                 detail: "simulated failure".to_owned(),
             });
         }
-        self.0
-            .borrow_mut()
-            .snapshots
+        self.refuse_in_read_only(destination, "btrfs subvolume snapshot")?;
+        copy_tree(source, destination).map_err(|err| ramet::error::Error::io(destination, err))?;
+        let mut log = self.0.borrow_mut();
+        log.snapshots
             .push((name_of(source), name_of(destination), read_only));
-        copy_tree(source, destination).map_err(|err| ramet::error::Error::io(destination, err))
+        if read_only {
+            log.read_only.insert(destination.to_owned());
+        }
+        Ok(())
     }
 
     fn delete_subvolume(&self, path: &Path) -> Result<()> {
@@ -296,13 +361,37 @@ impl Btrfs for FakeBtrfs {
                 detail: "simulated failure".to_owned(),
             });
         }
-        self.0.borrow_mut().deleted.push(name_of(path));
+        self.refuse_in_read_only(path, "btrfs subvolume delete")?;
+        let holds_volume = fs::read_dir(path.join("volumes"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| is_volume_subvolume(&entry.path()));
+        if holds_volume {
+            return Err(ramet::error::Error::CommandFailed {
+                command: "btrfs subvolume delete".to_owned(),
+                detail: "Directory not empty".to_owned(),
+            });
+        }
+        let mut log = self.0.borrow_mut();
+        log.deleted.push(name_of(path));
+        log.read_only.remove(path);
         let _ = fs::remove_dir_all(path);
         Ok(())
     }
 
+    fn set_read_only(&self, path: &Path, read_only: bool) -> Result<()> {
+        let mut log = self.0.borrow_mut();
+        if read_only {
+            log.read_only.insert(path.to_owned());
+        } else {
+            log.read_only.remove(path);
+        }
+        Ok(())
+    }
+
     fn is_subvolume(&self, path: &Path) -> bool {
-        path.is_dir()
+        path.is_dir() && (!in_volumes_dir(path) || is_volume_subvolume(path))
     }
 
     fn usage(&self, path: &Path) -> Usage {
@@ -439,7 +528,10 @@ impl Fixture {
             .argvs()
             .into_iter()
             .map(|argv| program_names(&argv))
-            .filter(|argv| ["sudo", "mkdir", "tee", "chown", "install"].contains(&argv[0].as_str()))
+            .filter(|argv| {
+                ["sudo", "mkdir", "tee", "chown", "install", "cp", "mv", "rm"]
+                    .contains(&argv[0].as_str())
+            })
             .collect()
     }
 }
@@ -608,7 +700,10 @@ fn simulate_machine(machine: &RefCell<Machine>, root: &Path, cmd: &Cmd) -> Optio
             Some(Output::failure(1, "sudo: 3 incorrect password attempts"))
         }
         "sudo" => Some(as_root(machine, root, &argv[1..], cmd.input_text())),
-        "mkdir" | "tee" | "chown" | "install" => {
+        "mkdir" | "tee" | "chown" | "install" | "cp" | "mv" | "rm" => {
+            Some(as_root(machine, root, &argv, cmd.input_text()))
+        }
+        "btrfs" if argv.get(1).is_some_and(|arg| arg == "subvolume") => {
             Some(as_root(machine, root, &argv, cmd.input_text()))
         }
         _ => None,
@@ -660,6 +755,30 @@ fn as_root(
             state.fstab = Some((fields[0].to_owned(), fields[3].to_owned()));
         }
         "chown" => make_writable(root),
+        // What converting a volume takes.
+        "btrfs" if argv[1..3] == ["subvolume", "create"] => {
+            let path = Path::new(argv.last().expect("a subvolume"));
+            fs::create_dir_all(path).expect("btrfs subvolume create");
+            fs::write(path.join(VOLUME_MARK), "").expect("mark");
+        }
+        "btrfs" if argv[1..3] == ["subvolume", "delete"] => {
+            fs::remove_dir_all(argv.last().expect("a subvolume")).expect("btrfs subvolume delete");
+        }
+        "cp" => {
+            let [from, to] = &argv[argv.len() - 2..] else {
+                unreachable!()
+            };
+            copy_tree(Path::new(from), Path::new(to)).expect("cp");
+        }
+        "mv" => {
+            let [from, to] = &argv[argv.len() - 2..] else {
+                unreachable!()
+            };
+            fs::rename(from, to).expect("mv");
+        }
+        "rm" => {
+            let _ = fs::remove_dir_all(argv.last().expect("a path"));
+        }
         other => panic!("unexpected root command {other}"),
     }
     Output::success_with("")

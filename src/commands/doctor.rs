@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use crate::commands::{Outcome, prerequisites, restore};
+use crate::compose::ComposeConfig;
 use crate::context::Context;
 use crate::env::{Env, store, unpublished_named_ports};
 use crate::error::Result;
@@ -495,9 +496,14 @@ fn check_env(ctx: &Context, report: &mut Report<'_>, env: &Env, live: &BTreeSet<
             services.join(", ")
         ));
     }
+    check_volumes(ctx, report, env, &config);
+}
 
+/// Reports on the named volumes of an env, as `config` declares them.
+fn check_volumes(ctx: &Context, report: &mut Report<'_>, env: &Env, config: &ComposeConfig) {
     let volumes = config.declared_volumes();
-    let volumes_dir = layout.volumes_dir(&env.project, &env.name);
+    let volumes_dir = ctx.layout().volumes_dir(&env.project, &env.name);
+    // A volume name never starts with a dot: what does is a conversion's.
     let on_disk: BTreeSet<String> = sorted_entries(&volumes_dir)
         .into_iter()
         .filter(|path| path.is_dir())
@@ -505,7 +511,20 @@ fn check_env(ctx: &Context, report: &mut Report<'_>, env: &Env, live: &BTreeSet<
             path.file_name()
                 .map(|name| name.to_string_lossy().into_owned())
         })
+        .filter(|name| !name.starts_with('.'))
         .collect();
+    let plain: Vec<&str> = on_disk
+        .iter()
+        .filter(|volume| !ctx.subvolumes().is_subvolume(&volumes_dir.join(volume)))
+        .map(String::as_str)
+        .collect();
+    if !plain.is_empty() {
+        report.info(format!(
+            "plain directories from an earlier ramet, which `ramet compose down -v` cannot \
+             empty: {}; `ramet setup` converts them",
+            plain.join(", ")
+        ));
+    }
     for volume in &volumes.external {
         report.warn(format!(
             "volume `{volume}` is external: left as it is, not isolated by ramet"

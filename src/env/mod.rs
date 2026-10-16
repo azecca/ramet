@@ -181,7 +181,8 @@ impl Env {
     }
 
     /// Regenerates the env's compose configuration; called before every
-    /// compose command. Returns the path of the generated file.
+    /// compose command. Returns the configuration as resolved, before its
+    /// rewriting for the env.
     ///
     /// The profiles of `.ramet.json` are replayed every time; `extra_profiles`
     /// are added for this invocation only (`ramet compose run --profile tools
@@ -189,7 +190,11 @@ impl Env {
     /// `checkpoint`, `new` and `restore` would regenerate the configuration
     /// without the profiled services, and without their named volumes, which
     /// `docker compose config` drops too.
-    pub fn regenerate(&mut self, ctx: &Context, extra_profiles: &[String]) -> Result<PathBuf> {
+    pub fn regenerate(
+        &mut self,
+        ctx: &Context,
+        extra_profiles: &[String],
+    ) -> Result<ComposeConfig> {
         let settings = self.settings()?;
         let mut config = self.resolve_with(ctx, &settings, extra_profiles)?;
         let keys = config.published_ports();
@@ -210,17 +215,26 @@ impl Env {
 
         let layout = ctx.layout();
         let volumes_dir = layout.volumes_dir(&self.project, &self.name);
+        create_dir_all(&volumes_dir)?;
         // An empty directory is enough: images running under a dedicated uid
         // (postgres) fix the owner themselves on first start.
+        let subvolumes = ctx.subvolumes();
+        let mut devices = BTreeMap::new();
         for volume in config.declared_volumes().managed {
-            create_dir_all(&volumes_dir.join(volume))?;
+            let device = subvolumes.prepare_volume(&volumes_dir.join(&volume))?;
+            devices.insert(volume, device);
         }
-        let path = layout.compose_file(&self.project, &self.name);
+        let device = |name: &str| {
+            devices
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| volumes_dir.join(name))
+        };
         write_if_changed(
-            &path,
-            &config.for_env(&volumes_dir, &self.ports.map).to_json(),
+            &layout.compose_file(&self.project, &self.name),
+            &config.for_env(device, &self.ports.map).to_json(),
         )?;
-        Ok(path)
+        Ok(config)
     }
 
     /// Gives a host port to every published port in `keys` that has none yet.

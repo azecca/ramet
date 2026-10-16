@@ -9,6 +9,7 @@
 mod support;
 
 mod checkpoint;
+mod compose;
 mod data_volume;
 mod deinit;
 mod df;

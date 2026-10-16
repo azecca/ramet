@@ -41,7 +41,7 @@ container.
 ```sh
 rustup target add x86_64-unknown-linux-musl   # once: the bench runs Alpine
 tests/lab.sh up             # creates the bench: nested docker, btrfs-progs, a user `dev`
-tests/lab.sh run            # builds ramet, installs it with install.sh, then resize, doctor and the 13 steps
+tests/lab.sh run            # builds ramet, installs it with install.sh, then resize, doctor, the 14 steps and the conversion of an old volume
 tests/lab.sh run --upto 3   # stops the scenario after step 3
 tests/lab.sh shell          # a shell in the bench, to dig around
 tests/lab.sh down           # removes the bench and everything in it

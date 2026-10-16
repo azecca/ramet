@@ -6,7 +6,7 @@
 //! volume, and keeping the `name` of a network.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::PathBuf;
 
 use serde_json::{Map, Value, json};
 
@@ -161,10 +161,11 @@ impl ComposeConfig {
         })
     }
 
-    /// The configuration rewritten for an env whose named volumes live under
-    /// `volumes_dir` and whose host ports are `ports`.
+    /// The configuration rewritten for an env whose named volumes are the
+    /// directories `device` gives, by volume name, and whose host ports are
+    /// `ports`.
     ///
-    /// - Named volumes become bind mounts into `volumes_dir`. The whole
+    /// - Named volumes become bind mounts of their directory. The whole
     ///   definition is replaced: the `name` compose resolves would pin the
     ///   docker volume name and stop compose from prefixing it with the
     ///   project name, so every env would share the same volume.
@@ -179,7 +180,7 @@ impl ComposeConfig {
     ///
     /// External volumes and networks, and bind mounts, are left as they are.
     #[must_use]
-    pub fn for_env(&self, volumes_dir: &Path, ports: &PortMap) -> Self {
+    pub fn for_env(&self, device: impl Fn(&str) -> PathBuf, ports: &PortMap) -> Self {
         let mut config = self.0.clone();
         config.remove("name");
 
@@ -190,7 +191,7 @@ impl ComposeConfig {
                     "driver_opts": {
                         "type": "none",
                         "o": "bind",
-                        "device": volumes_dir.join(name).to_string_lossy(),
+                        "device": device(name).to_string_lossy(),
                     },
                 });
             }
@@ -320,7 +321,10 @@ mod tests {
             .collect();
         Value::Object(
             config
-                .for_env(Path::new("/srv/ramet/example/feat-a/volumes"), &ports)
+                .for_env(
+                    |name| PathBuf::from(format!("/srv/ramet/example/feat-a/volumes/{name}/_data")),
+                    &ports,
+                )
                 .as_map()
                 .clone(),
         )
@@ -332,7 +336,7 @@ mod tests {
             transform(&example(), &[])["volumes"]["pgdata"],
             json!({"driver": "local", "driver_opts": {
                 "type": "none", "o": "bind",
-                "device": "/srv/ramet/example/feat-a/volumes/pgdata"}})
+                "device": "/srv/ramet/example/feat-a/volumes/pgdata/_data"}})
         );
     }
 

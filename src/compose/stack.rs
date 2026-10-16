@@ -149,9 +149,68 @@ pub fn extract_profiles(args: &[String]) -> Vec<String> {
     profiles
 }
 
+/// Whether a `ramet compose` command is a `down` removing volumes: `-v`, or
+/// `--volumes`, without `--dry-run`.
+pub fn removes_volumes(args: &[String]) -> bool {
+    if args.iter().any(|arg| arg == "--dry-run") {
+        return false;
+    }
+    let mut args = args.iter().take_while(|arg| *arg != "--");
+    // Options of compose itself come first, some followed by a value.
+    let verb = loop {
+        match args.next().map(String::as_str) {
+            None => return false,
+            Some(
+                "-f"
+                | "--file"
+                | "-p"
+                | "--project-name"
+                | "--project-directory"
+                | "--profile"
+                | "--env-file"
+                | "--ansi"
+                | "--progress"
+                | "--parallel",
+            ) => {
+                args.next();
+            }
+            Some(arg) if arg.starts_with('-') => {}
+            Some(verb) => break verb,
+        }
+    };
+    verb == "down" && args.any(|arg| matches!(arg.as_str(), "-v" | "--volumes" | "--volumes=true"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(line: &str) -> Vec<String> {
+        line.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn recognizes_a_down_removing_volumes() {
+        assert!(removes_volumes(&words("down -v")));
+        assert!(removes_volumes(&words("down --remove-orphans --volumes")));
+        assert!(removes_volumes(&words(
+            "--profile tools -f x.yml down -t 3 -v"
+        )));
+        assert!(removes_volumes(&words("--ansi never down --volumes=true")));
+    }
+
+    #[test]
+    fn anything_else_keeps_the_volumes() {
+        assert!(!removes_volumes(&words("down")));
+        assert!(!removes_volumes(&words("down --volumes=false")));
+        assert!(!removes_volumes(&words("rm -v")));
+        assert!(!removes_volumes(&words("run app down -v")));
+        assert!(!removes_volumes(&words("--profile down up -v")));
+        assert!(!removes_volumes(&words("-v")));
+        assert!(!removes_volumes(&words("down -- -v")));
+        assert!(!removes_volumes(&words("--dry-run down -v")));
+        assert!(!removes_volumes(&words("down -v --dry-run")));
+    }
 
     fn state(ps_output: &str) -> StackState {
         let declared = BTreeSet::from(["web".to_owned(), "db".to_owned()]);

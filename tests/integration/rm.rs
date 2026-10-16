@@ -4,7 +4,7 @@ use ramet::commands::{Outcome, rm};
 use ramet::error::{Error, Result};
 use std::assert_matches;
 
-use crate::support::{Fixture, PROJECT};
+use crate::support::{Fixture, PROJECT, add_volume};
 
 fn remove(fx: &Fixture, name: &str, keep_checkpoints: bool, yes: bool) -> Result<Outcome> {
     let args = rm::Args {
@@ -186,4 +186,15 @@ fn never_removes_a_directory_git_does_not_list_as_a_worktree() {
         "{}",
         fx.stdout()
     );
+}
+
+#[test]
+fn deletes_the_volumes_of_the_env_before_its_subvolume() {
+    let fx = Fixture::with_main_env();
+    fx.secondary_env("feat-a");
+    let volume = fx.layout().volumes_dir(PROJECT, "feat-a").join("pgdata");
+    add_volume(&volume, &["PG_VERSION"]);
+    remove(&fx, "feat-a", false, true).unwrap();
+    assert_eq!(fx.btrfs.0.borrow().deleted, ["pgdata", "feat-a"]);
+    assert!(!fx.env_dir("feat-a").exists());
 }

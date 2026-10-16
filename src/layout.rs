@@ -3,7 +3,8 @@
 //! ```text
 //! /srv/ramet/<project>/              project directory (plain directory)
 //! ├── main/                          subvolume of the env "main"
-//! │   ├── volumes/<volume>/          one directory per named compose volume
+//! │   ├── volumes/<volume>/          one subvolume per named compose volume
+//! │   │   └── _data/                 what the containers see
 //! │   ├── env.json                   env metadata
 //! │   └── ramet.compose.json         generated compose configuration (cache)
 //! └── main@<label>/                  checkpoint: read-only snapshot of "main"
@@ -11,6 +12,10 @@
 //!
 //! The env of the main clone is named after the repository's default branch,
 //! `main` here.
+//!
+//! Earlier versions of ramet made each volume a plain directory, mounted as a
+//! whole. Those still work, but only root can empty them: `ramet setup`
+//! converts them.
 
 use std::path::{Path, PathBuf};
 
@@ -55,9 +60,20 @@ pub const LOW_SPACE_THRESHOLD: u64 = 4 * GIB;
 /// Separator between an env name and a checkpoint label in a subvolume name.
 pub const CHECKPOINT_SEPARATOR: char = '@';
 
+/// Directory of an env holding its named volumes.
+pub const VOLUMES_DIR: &str = "volumes";
+
+/// Directory of a volume's subvolume that its containers mount.
+///
+/// Images running under a dedicated uid (postgres) take ownership of the
+/// directory they mount and close it to others. The subvolume's root has to
+/// stay the user's: snapshotting or deleting it without privilege needs to
+/// open it (measured), hence one level between the two, as docker does for
+/// its own volumes.
+pub const VOLUME_DATA_DIR: &str = "_data";
+
 const ENV_FILE: &str = "env.json";
 const COMPOSE_FILE: &str = "ramet.compose.json";
-const VOLUMES_DIR: &str = "volumes";
 const WORKTREES_SUFFIX: &str = ".wt";
 
 /// Paths of the data root and of the image that backs it.
@@ -106,7 +122,7 @@ impl Layout {
         self.env_dir(project, &checkpoint_name(env, label))
     }
 
-    /// Directory holding one sub-directory per named volume of `env`.
+    /// Directory holding the named volumes of `env`, one entry per volume.
     pub fn volumes_dir(&self, project: &str, env: &str) -> PathBuf {
         self.env_dir(project, env).join(VOLUMES_DIR)
     }

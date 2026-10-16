@@ -243,7 +243,7 @@ fn writes_the_transformed_configuration() {
         device.as_str().unwrap(),
         fx.layout()
             .volumes_dir(PROJECT, "feat-a")
-            .join("pgdata")
+            .join("pgdata/_data")
             .display()
             .to_string()
     );
@@ -251,17 +251,40 @@ fn writes_the_transformed_configuration() {
 }
 
 #[test]
-fn creates_a_directory_per_managed_volume() {
+fn creates_a_subvolume_per_managed_volume() {
     let fx = Fixture::new();
     fx.runner.set_config(example_config());
     let mut env = fx.save_env(fx.env("main", |env| env.worktree = fx.clone.clone()));
     regenerate(&fx, &mut env, &[]);
     let volumes = fx.layout().volumes_dir(PROJECT, "main");
-    assert!(volumes.join("pgdata").is_dir());
+    let ctx = fx.ctx();
+    assert!(ctx.subvolumes().is_subvolume(&volumes.join("pgdata")));
+    assert!(volumes.join("pgdata/_data").is_dir());
     assert!(
         !volumes.join("shared").exists(),
         "external volumes are not ramet's"
     );
+}
+
+#[test]
+fn a_volume_left_a_plain_directory_is_mounted_as_it_is() {
+    // An earlier ramet made them so: their data is right in the directory.
+    let fx = Fixture::new();
+    fx.runner.set_config(example_config());
+    let mut env = fx.save_env(fx.env("main", |env| env.worktree = fx.clone.clone()));
+    let pgdata = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    write_file(&pgdata, "PG_VERSION", "16");
+    regenerate(&fx, &mut env, &[]);
+    let generated: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(fx.layout().compose_file(PROJECT, "main")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        generated["volumes"]["pgdata"]["driver_opts"]["device"],
+        pgdata.display().to_string()
+    );
+    assert!(!fx.ctx().subvolumes().is_subvolume(&pgdata));
+    assert!(!pgdata.join("_data").exists());
 }
 
 #[test]

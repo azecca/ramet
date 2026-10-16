@@ -437,6 +437,15 @@ pub enum Error {
         path: PathBuf,
     },
 
+    /// `docker compose down -v` removed volumes whose data ramet cannot
+    /// delete: plain directories from an earlier version, holding files of
+    /// other users.
+    #[error("{}", not_emptied(volumes))]
+    VolumesNotEmptied {
+        /// The volumes.
+        volumes: Vec<String>,
+    },
+
     /// A checkpoint with this label already exists.
     #[error("checkpoint \"{label}\" already exists for env \"{env}\"")]
     CheckpointExists {
@@ -549,6 +558,8 @@ pub enum DeletionRefusal {
     },
     /// The target is a plain directory, not a btrfs subvolume.
     NotSubvolume,
+    /// The target is not exactly `<root>/<project>/<env>/volumes/<volume>`.
+    NotVolume,
 }
 
 impl fmt::Display for DeletionRefusal {
@@ -562,6 +573,7 @@ impl fmt::Display for DeletionRefusal {
                 write!(f, "not an env of {}", project_dir.display())
             }
             Self::NotSubvolume => f.write_str("not a btrfs subvolume"),
+            Self::NotVolume => f.write_str("expected <root>/<project>/<env>/volumes/<volume>"),
         }
     }
 }
@@ -606,6 +618,23 @@ fn discovery_hint(worktree: &Path, nested: Option<&Path>) -> String {
         worktree = worktree.display(),
         dir = dir.display()
     )
+}
+
+/// "volume `db` was not emptied: …", or its plural.
+fn not_emptied(volumes: &[String]) -> String {
+    let names: Vec<String> = volumes.iter().map(|name| format!("`{name}`")).collect();
+    let names = names.join(", ");
+    if volumes.len() == 1 {
+        format!(
+            "volume {names} was not emptied: an earlier ramet made it a plain directory, which \
+             only root can empty"
+        )
+    } else {
+        format!(
+            "volumes {names} were not emptied: an earlier ramet made them plain directories, \
+             which only root can empty"
+        )
+    }
 }
 
 /// `names` joined with commas, or `(none)`.
@@ -751,9 +780,13 @@ impl Error {
         Some(hint)
     }
 
-    /// What the user can do about an error of the data volume, if anything.
+    /// What the user can do about an error of the data volume or of the
+    /// volumes in it, if anything.
     fn volume_hint(&self) -> Option<String> {
         let hint = match self {
+            Self::VolumesNotEmptied { .. } => "`ramet setup` converts them, with your password; \
+                                               then run `ramet compose down -v` again"
+                .to_owned(),
             Self::ForeignMount { .. } => "unmount it, or choose another mount point".to_owned(),
             Self::NotMounted { .. } => {
                 "run `ramet setup`: it prepares the data volume, once per machine".to_owned()

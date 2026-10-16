@@ -174,6 +174,14 @@ cleanup() {
         case "$p" in "$ROOT"/example/*) : ;; *) die "refus de supprimer $p" ;; esac
         info "btrfs subvolume delete $p"
         btrfs property set "$p" ro false >/dev/null 2>&1 || true
+        # Ses volumes sont des sous-volumes imbriqués : btrfs refuse de
+        # supprimer un sous-volume qui en contient encore.
+        local v
+        for v in "$p"/volumes/* "$p"/volumes/.ramet-*; do
+          is_subvol "$v" || continue
+          btrfs property set "$v" ro false >/dev/null 2>&1 || true
+          btrfs subvolume delete "$v" >/dev/null
+        done
         btrfs subvolume delete "$p" >/dev/null
       done
     fi
@@ -247,16 +255,17 @@ step 2 "ramet init : migration des volumes, données conservées"
 need_ramet
 rmt "$PROJ" init
 assert_subvol "$DATA/main"
-assert_dir "$DATA/main/volumes/pgdata"
-assert_dir "$DATA/main/volumes/uploads"
+# Un sous-volume par volume : le vider, c'est le supprimer, sans privilège.
+assert_subvol "$DATA/main/volumes/pgdata"
+assert_subvol "$DATA/main/volumes/uploads"
 [ -f "$DATA/main/env.json" ] || die "env.json manquant"
 ok "env.json écrit"
 # pgdata est chowné 70:70 mode 0700 par postgres : illisible pour un compte
 # ordinaire. On vérifie donc autrement.
-assert_eq "$DATA/main/volumes/pgdata" \
+assert_eq "$DATA/main/volumes/pgdata/_data" \
   "$(docker volume inspect example-main_pgdata --format '{{.Options.device}}')" \
-  "le volume docker de main pointe sur le sous-volume btrfs"
-assert_eq "coucou-classique" "$(cat "$DATA/main/volumes/uploads/marker.txt" 2>/dev/null)" \
+  "le volume docker de main pointe dans le sous-volume btrfs"
+assert_eq "coucou-classique" "$(cat "$DATA/main/volumes/uploads/_data/marker.txt" 2>/dev/null)" \
   "le témoin uploads est bien sur disque dans le sous-volume"
 rmt "$PROJ" compose exec -T db test -f /var/lib/postgresql/data/PG_VERSION \
   || die "pas de cluster postgres dans le datadir monté"
@@ -361,7 +370,7 @@ PY
 grep -q "cache:/var/cache/ramet" "$A/compose.yml" || die "modification du compose ratée"
 ok "volume nommé 'cache' ajouté au compose de feat-a"
 rmt "$A" compose up -d --wait
-assert_dir "$DATA/feat-a/volumes/cache"
+assert_subvol "$DATA/feat-a/volumes/cache"
 rmt "$A" compose exec -T web sh -c 'printf ok > /var/cache/ramet/t && cat /var/cache/ramet/t' | grep -qx ok \
   || die "le nouveau volume n'est pas écrivable"
 ok "nouveau volume monté et écrivable"
@@ -369,7 +378,25 @@ wait_pg "$A" ramet
 has_note "$A" ramet r2-feat-a "les données existantes survivent au reload du compose"
 
 # ====================================================================== 9 =====
-step 9 "ls --json cohérent, doctor sans erreur"
+step 9 "ramet compose down -v : les données des volumes partent avec eux"
+assert_eq "ok" "$(rmt "$A" compose exec -T web cat /var/cache/ramet/t)" "témoin présent dans cache"
+rmt "$A" compose down -v
+assert_subvol "$DATA/feat-a/volumes/pgdata"
+assert_eq "" "$(ls -A "$DATA/feat-a/volumes/cache/_data")" "cache vidé sur disque"
+rmt "$A" compose up -d --wait
+wait_pg "$A" ramet
+assert_eq "0" "$(psql_via "$A" ramet "select count(*) from pg_tables where tablename='notes';" | tr -d '[:space:]')" \
+  "base de feat-a repartie de zéro"
+assert_eq "" "$(get_upload "$A")" "uploads de feat-a vidé"
+assert_subvol "$DATA/feat-a@c1/volumes/pgdata"
+has_note "$PROJ" ramet r3-main "main intact"
+rmt "$A" restore c1 --yes
+wait_pg "$A" ramet
+has_note "$A" ramet r2-feat-a "c1 rend à feat-a ses données d'avant le down -v"
+assert_eq "coucou-classique" "$(get_upload "$A")" "uploads rendu par c1"
+
+# ===================================================================== 10 =====
+step 10 "ls --json cohérent, doctor sans erreur"
 rmt "$PROJ" ls --json | python3 -c '
 import json,sys
 d=json.load(sys.stdin)
@@ -397,8 +424,8 @@ echo "$DOC" | grep -q '!' && die "doctor signale un avertissement :
 $(echo "$DOC" | grep '!')"
 ok "doctor sans erreur ni avertissement"
 
-# ===================================================================== 10 =====
-step 10 "ramet df puis prune : un worktree supprimé à la main"
+# ===================================================================== 11 =====
+step 11 "ramet df puis prune : un worktree supprimé à la main"
 rmt "$PROJ" df | sed 's/^/     /'
 rmt "$PROJ" df --json | python3 -c '
 import json,sys
@@ -432,8 +459,8 @@ inn "$PROJ" git worktree list | grep -q feat-b && die "git connaît encore le wo
 rmt "$PROJ" prune | grep -q "nothing to prune" || die "un second prune devrait n'avoir rien à faire"
 ok "second prune : rien à faire"
 
-# ===================================================================== 11 =====
-step 11 "ramet rm : env, checkpoints et worktree supprimés, main intact"
+# ===================================================================== 12 =====
+step 12 "ramet rm : env, checkpoints et worktree supprimés, main intact"
 rmt "$PROJ" rm feat-a --yes
 assert_nosubvol "$DATA/feat-a"
 assert_nosubvol "$DATA/feat-a@c1"
@@ -444,8 +471,8 @@ has_note "$PROJ" ramet r1-classique "main intact"
 has_note "$PROJ" ramet r3-main      "main intact"
 inn "$PROJ" git worktree list | grep -qE 'feat-(a|b)' && die "worktree résiduel" || ok "aucun worktree résiduel"
 
-# ===================================================================== 12 =====
-step 12 "retour au docker compose classique, volumes distincts"
+# ===================================================================== 13 =====
+step 13 "retour au docker compose classique, volumes distincts"
 rmt "$PROJ" compose down
 inn "$PROJ" docker compose up -d --wait
 wait_pg "$PROJ" plain
@@ -453,8 +480,8 @@ has_note   "$PROJ" plain r1-classique "la stack classique retrouve ses propres v
 lacks_note "$PROJ" plain r3-main      "les données écrites via ramet ne sont pas dans les volumes docker"
 assert_eq "coucou-classique" "$(http_body http://localhost:8080/uploads/marker.txt)" "nginx classique de retour sur 8080"
 
-# ===================================================================== 13 =====
-step 13 "ramet deinit : le projet est rendu, le dépôt intact"
+# ===================================================================== 14 =====
+step 14 "ramet deinit : le projet est rendu, le dépôt intact"
 rmt "$PROJ" deinit --yes
 assert_nodir "$DATA"
 [ -z "$(inn "$PROJ" git status --porcelain)" ] || die "le dépôt a été modifié"

@@ -150,6 +150,7 @@ or confirmed, naming what will be lost.
 | command | destroys |
 |---|---|
 | `ramet restore <label> --yes` | the env's data written since the checkpoint |
+| `ramet compose down -v` | the data of the env's named volumes, without asking; its checkpoints keep theirs |
 | `ramet checkpoint delete <label> --yes` | that checkpoint: the env can no longer be restored to it |
 | `ramet rm <env> --yes` | the env's worktree **with its uncommitted changes**, its data and its checkpoints; the branch stays |
 | `ramet sync --yes` | the local files (`.env`…) that differ from the source env's |

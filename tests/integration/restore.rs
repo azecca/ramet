@@ -6,7 +6,7 @@ use ramet::error::{Error, Result};
 use ramet::ports::PortRange;
 use std::assert_matches;
 
-use crate::support::Fixture;
+use crate::support::{Fixture, PROJECT, add_volume};
 
 fn run(fx: &Fixture, label: &str, yes: bool, pre_restore: bool) -> Result<Outcome> {
     let args = restore::Args {
@@ -182,4 +182,42 @@ fn offers_a_safety_checkpoint_in_a_terminal() {
             .keys()
             .any(|label| label.starts_with("pre-restore-"))
     );
+}
+
+#[test]
+fn the_volumes_are_rewound_with_the_rest() {
+    let fx = Fixture::with_main_env();
+    let volume = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    add_volume(&volume, &["before"]);
+    let checkpoint = fx.layout().checkpoint_dir(PROJECT, "main", "c1");
+    fx.ctx()
+        .subvolumes()
+        .snapshot_read_only(&fx.env_dir("main"), &checkpoint)
+        .unwrap();
+    let mut main = fx.load("main");
+    main.checkpoints.insert("c1".into(), Checkpoint::default());
+    fx.save_env(main);
+    std::fs::write(volume.join("_data/after"), "x").unwrap();
+
+    run(&fx, "c1", true, false).unwrap();
+    assert!(volume.join("_data/before").exists());
+    assert!(!volume.join("_data/after").exists());
+    assert!(fx.ctx().subvolumes().is_subvolume(&volume));
+    assert!(!fx.btrfs.is_read_only(&volume));
+    assert!(checkpoint.join("volumes/pgdata/_data/before").exists());
+}
+
+#[test]
+fn the_stack_stops_with_docker_s_records_of_its_volumes() {
+    // The checkpoint may hold a volume in the other form: compose would keep
+    // mounting the directory an old record names.
+    let fx = with_checkpoint();
+    run(&fx, "c1", true, false).unwrap();
+    let down = fx
+        .runner
+        .compose_calls()
+        .into_iter()
+        .find(|call| call.verb == "down")
+        .unwrap();
+    assert_eq!(down.args, ["-v", "--remove-orphans"]);
 }

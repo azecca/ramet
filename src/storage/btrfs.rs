@@ -4,6 +4,14 @@
 //! and the `user_subvol_rm_allowed` mount option, `subvolume create`,
 //! `snapshot`, `snapshot -r`, `property set` and `subvolume delete` all work
 //! unprivileged (measured).
+//!
+//! Each named volume is a subvolume nested in its env's, so that emptying it
+//! is deleting it: the files a container wrote belong to its own uid, and the
+//! user could not remove them one by one. btrfs stops at nested subvolumes,
+//! which leaves three things to [`Subvolumes`] (measured): a snapshot holds
+//! an empty directory in place of each, to be replaced by a snapshot of its
+//! own; a subvolume still holding one cannot be deleted; and nothing can be
+//! removed from a read-only one.
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
@@ -11,8 +19,9 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::error::{DeletionRefusal, Error, Result};
+use crate::layout::{VOLUME_DATA_DIR, VOLUMES_DIR};
 use crate::process::{Cmd, Runner, RunnerExt};
-use crate::util::fs::resolve;
+use crate::util::fs::{create_dir_all, resolve, sorted_entries};
 
 /// Inode number of the root directory of every btrfs subvolume.
 const SUBVOLUME_ROOT_INODE: u64 = 256;
@@ -57,6 +66,9 @@ pub trait Btrfs {
 
     /// Deletes the subvolume at `path`, without any check.
     fn delete_subvolume(&self, path: &Path) -> Result<()>;
+
+    /// Makes the subvolume at `path` read-only, or writable again.
+    fn set_read_only(&self, path: &Path, read_only: bool) -> Result<()>;
 
     /// Whether `path` is the root of a subvolume.
     fn is_subvolume(&self, path: &Path) -> bool;
@@ -111,6 +123,14 @@ impl Btrfs for BtrfsCli {
             .args(["ro", "false"]);
         self.runner.run_unchecked(&clear_read_only);
         self.subvolume(&["delete".as_ref(), path.as_ref()])
+    }
+
+    fn set_read_only(&self, path: &Path, read_only: bool) -> Result<()> {
+        let cmd = Cmd::new("btrfs")
+            .args(["property", "set"])
+            .arg(path)
+            .args(["ro", if read_only { "true" } else { "false" }]);
+        self.runner.run_checked(&cmd).map(drop)
     }
 
     fn is_subvolume(&self, path: &Path) -> bool {
@@ -185,14 +205,51 @@ impl<'a> Subvolumes<'a> {
         self.btrfs.create_subvolume(path)
     }
 
-    /// Creates a writable snapshot of `source` at `destination`.
+    /// Creates a writable snapshot of `source` at `destination`, volumes
+    /// included.
     pub fn snapshot(&self, source: &Path, destination: &Path) -> Result<()> {
-        self.btrfs.snapshot(source, destination, false)
+        self.btrfs.snapshot(source, destination, false)?;
+        self.snapshot_volumes(source, destination, false)
     }
 
-    /// Creates a read-only snapshot of `source` at `destination`.
+    /// Creates a read-only snapshot of `source` at `destination`, volumes
+    /// included.
+    ///
+    /// The snapshot is taken writable, to receive its volumes, and only then
+    /// made read-only, together with each of them.
     pub fn snapshot_read_only(&self, source: &Path, destination: &Path) -> Result<()> {
-        self.btrfs.snapshot(source, destination, true)
+        self.btrfs.snapshot(source, destination, false)?;
+        self.snapshot_volumes(source, destination, true)?;
+        self.finish(destination, self.btrfs.set_read_only(destination, true))
+    }
+
+    /// Puts a snapshot of each volume of `source` in place of the empty
+    /// directory btrfs left for it in `destination`.
+    fn snapshot_volumes(&self, source: &Path, destination: &Path, read_only: bool) -> Result<()> {
+        for volume in volume_subvolumes(self.btrfs, source) {
+            let target = destination
+                .join(VOLUMES_DIR)
+                .join(volume.file_name().unwrap_or_default());
+            let placed = fs::remove_dir(&target)
+                .map_err(|source| Error::io(&target, source))
+                .and_then(|()| self.btrfs.snapshot(&volume, &target, read_only));
+            self.finish(destination, placed)?;
+        }
+        Ok(())
+    }
+
+    /// Passes `result` on, deleting the half-made snapshot at `destination`
+    /// first when it is an error: nothing else would.
+    fn finish(&self, destination: &Path, result: Result<()>) -> Result<()> {
+        if result.is_err() {
+            let project = destination
+                .parent()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy();
+            let _ = self.delete(&project, destination);
+        }
+        result
     }
 
     /// Whether `path` is the root of a subvolume.
@@ -200,10 +257,47 @@ impl<'a> Subvolumes<'a> {
         self.btrfs.is_subvolume(path)
     }
 
-    /// Deletes a subvolume of `project` after checking that it is one of ramet's.
+    /// Deletes a subvolume of `project`, and the volumes nested in it, after
+    /// checking that each is one of ramet's.
     pub fn delete(&self, project: &str, path: &Path) -> Result<()> {
         let target = self.check_deletable(project, path)?;
+        let volumes = volume_subvolumes(self.btrfs, &target)
+            .iter()
+            .map(|volume| self.check_volume(project, volume))
+            .collect::<Result<Vec<_>>>()?;
+        if !volumes.is_empty() {
+            // A checkpoint is read-only: its volumes cannot leave it before.
+            self.btrfs.set_read_only(&target, false)?;
+        }
+        for volume in &volumes {
+            self.btrfs.delete_subvolume(volume)?;
+        }
         self.btrfs.delete_subvolume(&target)
+    }
+
+    /// Makes `path` the subvolume of a volume, if nothing is there yet, and
+    /// returns the directory its containers mount.
+    ///
+    /// A plain directory left by an earlier version of ramet is mounted as
+    /// it is.
+    pub fn prepare_volume(&self, path: &Path) -> Result<PathBuf> {
+        if !path.exists() {
+            self.btrfs.create_subvolume(path)?;
+        } else if !self.btrfs.is_subvolume(path) {
+            return Ok(path.to_owned());
+        }
+        let data = path.join(VOLUME_DATA_DIR);
+        create_dir_all(&data)?;
+        Ok(data)
+    }
+
+    /// Replaces the volume at `path`, of an env of `project`, with an empty
+    /// one, after checking that it is one of ramet's volume subvolumes.
+    pub fn recreate_volume(&self, project: &str, path: &Path) -> Result<()> {
+        let target = self.check_volume(project, path)?;
+        self.btrfs.delete_subvolume(&target)?;
+        self.btrfs.create_subvolume(&target)?;
+        create_dir_all(&target.join(VOLUME_DATA_DIR))
     }
 
     /// Checks twice that `path` may be deleted by a command acting in
@@ -214,28 +308,70 @@ impl<'a> Subvolumes<'a> {
     ///    another project are never a target.
     /// 2. It is a btrfs subvolume, not an ordinary directory.
     pub fn check_deletable(&self, project: &str, path: &Path) -> Result<PathBuf> {
+        let (target, relative) = self.locate(project, path)?;
+        let depth = relative.len();
+        if depth != 2 {
+            return Err(refusal(&target, DeletionRefusal::WrongDepth { depth }));
+        }
+        self.require_subvolume(target)
+    }
+
+    /// The same checks for a volume: once resolved, `path` is exactly
+    /// `<root>/<project>/<env>/volumes/<volume>`, and a subvolume.
+    fn check_volume(&self, project: &str, path: &Path) -> Result<PathBuf> {
+        let (target, relative) = self.locate(project, path)?;
+        if relative.len() != 4 || relative[2] != VOLUMES_DIR {
+            return Err(refusal(&target, DeletionRefusal::NotVolume));
+        }
+        self.require_subvolume(target)
+    }
+
+    /// `path` resolved, and its components below the root, the first of
+    /// which must be `project`.
+    fn locate(&self, project: &str, path: &Path) -> Result<(PathBuf, Vec<String>)> {
         let target = resolve(path);
         let root = resolve(self.root);
-        let refuse = |reason| Error::DeletionRefused {
-            path: target.clone(),
-            reason,
-        };
-        let relative = target
+        let relative: Vec<String> = target
             .strip_prefix(&root)
-            .map_err(|_| refuse(DeletionRefusal::OutsideRoot { root: root.clone() }))?;
-        let depth = relative.components().count();
-        if depth != 2 {
-            return Err(refuse(DeletionRefusal::WrongDepth { depth }));
+            .map_err(|_| refusal(&target, DeletionRefusal::OutsideRoot { root: root.clone() }))?
+            .components()
+            .map(|part| part.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if relative.len() >= 2 && relative[0] != project {
+            let project_dir = root.join(project);
+            return Err(refusal(
+                &target,
+                DeletionRefusal::OtherProject { project_dir },
+            ));
         }
-        let project_dir = root.join(project);
-        if target.parent() != Some(project_dir.as_path()) {
-            return Err(refuse(DeletionRefusal::OtherProject { project_dir }));
-        }
-        if !self.btrfs.is_subvolume(&target) {
-            return Err(refuse(DeletionRefusal::NotSubvolume));
-        }
-        Ok(target)
+        Ok((target, relative))
     }
+
+    fn require_subvolume(&self, target: PathBuf) -> Result<PathBuf> {
+        if self.btrfs.is_subvolume(&target) {
+            Ok(target)
+        } else {
+            Err(refusal(&target, DeletionRefusal::NotSubvolume))
+        }
+    }
+}
+
+fn refusal(path: &Path, reason: DeletionRefusal) -> Error {
+    Error::DeletionRefused {
+        path: path.to_owned(),
+        reason,
+    }
+}
+
+/// The volumes of the env or checkpoint at `dir` that are subvolumes, as
+/// opposed to the plain directories of earlier versions.
+///
+/// A symbolic link is never one: it could lead anywhere.
+pub fn volume_subvolumes(btrfs: &dyn Btrfs, dir: &Path) -> Vec<PathBuf> {
+    sorted_entries(&dir.join(VOLUMES_DIR))
+        .into_iter()
+        .filter(|path| !path.is_symlink() && btrfs.is_subvolume(path))
+        .collect()
 }
 
 #[cfg(test)]
@@ -271,6 +407,9 @@ mod tests {
         }
         fn delete_subvolume(&self, path: &Path) -> Result<()> {
             self.0.delete_subvolume(path)
+        }
+        fn set_read_only(&self, path: &Path, read_only: bool) -> Result<()> {
+            self.0.set_read_only(path, read_only)
         }
         fn is_subvolume(&self, path: &Path) -> bool {
             path.is_dir()
@@ -442,6 +581,88 @@ mod tests {
             vec![
                 vec!["btrfs", "property", "set", &path, "ro", "false"],
                 vec!["btrfs", "subvolume", "delete", &path],
+            ]
+        );
+    }
+
+    #[test]
+    fn deleting_an_env_deletes_its_volumes_first() {
+        // btrfs refuses to delete a subvolume still holding one, and nothing
+        // leaves a read-only checkpoint before it is made writable.
+        let fixture = Fixture::new();
+        let checkpoint = fixture.root.join("demo/main@c1");
+        fs::create_dir_all(checkpoint.join("volumes/pgdata")).unwrap();
+        let btrfs = fixture.btrfs();
+        Subvolumes::new(&btrfs, &fixture.root)
+            .delete("demo", &checkpoint)
+            .unwrap();
+        let path = checkpoint.display().to_string();
+        let volume = checkpoint.join("volumes/pgdata").display().to_string();
+        assert_eq!(
+            fixture.commands(),
+            vec![
+                vec!["btrfs", "property", "set", &path, "ro", "false"],
+                vec!["btrfs", "property", "set", &volume, "ro", "false"],
+                vec!["btrfs", "subvolume", "delete", &volume],
+                vec!["btrfs", "property", "set", &path, "ro", "false"],
+                vec!["btrfs", "subvolume", "delete", &path],
+            ]
+        );
+    }
+
+    fn volume_refusal(fixture: &Fixture, path: &Path) -> DeletionRefusal {
+        let btrfs = fixture.btrfs();
+        match Subvolumes::new(&btrfs, &fixture.root).recreate_volume("demo", path) {
+            Err(Error::DeletionRefused { reason, .. }) => reason,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn only_a_volume_of_the_project_is_recreated() {
+        let fixture = Fixture::new();
+        for path in [
+            "demo/main",
+            "demo/main/volumes",
+            "demo/main/other/pgdata",
+            "demo/main/volumes/pgdata/_data",
+        ] {
+            fs::create_dir_all(fixture.root.join(path)).unwrap();
+            assert_eq!(
+                volume_refusal(&fixture, &fixture.root.join(path)),
+                DeletionRefusal::NotVolume,
+                "{path}"
+            );
+        }
+        let foreign = fixture.root.join("other/main/volumes/pgdata");
+        fs::create_dir_all(&foreign).unwrap();
+        assert_matches!(
+            volume_refusal(&fixture, &foreign),
+            DeletionRefusal::OtherProject { .. }
+        );
+        let climbing = fixture.root.join("demo/main/volumes/../../../../etc");
+        assert_matches!(
+            volume_refusal(&fixture, &climbing),
+            DeletionRefusal::OutsideRoot { .. }
+        );
+        assert!(fixture.commands().is_empty());
+    }
+
+    #[test]
+    fn recreating_a_volume_deletes_it_and_creates_it_empty() {
+        let fixture = Fixture::new();
+        let volume = fixture.root.join("demo/main/volumes/pgdata");
+        fs::create_dir_all(&volume).unwrap();
+        let btrfs = fixture.btrfs();
+        Subvolumes::new(&btrfs, &fixture.root)
+            .recreate_volume("demo", &volume)
+            .unwrap();
+        let path = volume.display().to_string();
+        assert_eq!(
+            fixture.commands()[1..],
+            [
+                vec!["btrfs", "subvolume", "delete", &path],
+                vec!["btrfs", "subvolume", "create", &path],
             ]
         );
     }

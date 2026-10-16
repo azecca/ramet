@@ -5,7 +5,7 @@ use ramet::env::Checkpoint;
 use ramet::error::{Error, Result};
 use std::assert_matches;
 
-use crate::support::{Fixture, PROJECT};
+use crate::support::{Fixture, PROJECT, add_volume};
 
 fn take(fx: &Fixture, label: &str, customize: impl FnOnce(&mut checkpoint::Create)) -> Result<()> {
     let mut create = checkpoint::Create {
@@ -73,9 +73,14 @@ fn snapshots_read_only_and_records_metadata() {
         args.message = Some("before migration".into());
     })
     .unwrap();
+    // Taken writable to receive its volumes, then made read-only.
     assert_eq!(
         fx.btrfs.0.borrow().snapshots,
-        [("main".into(), "main@c1".into(), true)]
+        [("main".into(), "main@c1".into(), false)]
+    );
+    assert!(
+        fx.btrfs
+            .is_read_only(&fx.layout().checkpoint_dir(PROJECT, "main", "c1"))
     );
     let meta = &fx.load("main").checkpoints["c1"];
     assert_eq!(meta.message.as_deref(), Some("before migration"));
@@ -206,4 +211,32 @@ fn a_failed_deletion_keeps_the_record() {
     fx.btrfs.0.borrow_mut().fail_deletes = true;
     assert!(delete(&fx, "c1", true).is_err());
     assert!(fx.load("main").checkpoints.contains_key("c1"));
+}
+
+#[test]
+fn each_volume_gets_a_read_only_snapshot_of_its_own() {
+    let fx = Fixture::with_main_env();
+    let volume = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    add_volume(&volume, &["PG_VERSION"]);
+    take(&fx, "c1", |_| {}).unwrap();
+    let copy = fx
+        .layout()
+        .checkpoint_dir(PROJECT, "main", "c1")
+        .join("volumes/pgdata");
+    assert!(copy.join("_data/PG_VERSION").exists());
+    assert!(fx.ctx().subvolumes().is_subvolume(&copy));
+    assert!(fx.btrfs.is_read_only(&copy));
+    assert!(!fx.btrfs.is_read_only(&volume));
+}
+
+#[test]
+fn deleting_a_checkpoint_deletes_its_volumes_first() {
+    let fx = Fixture::with_main_env();
+    let volume = fx.layout().volumes_dir(PROJECT, "main").join("pgdata");
+    add_volume(&volume, &["PG_VERSION"]);
+    take(&fx, "c1", |_| {}).unwrap();
+    assert_eq!(delete(&fx, "c1", true).unwrap(), Outcome::Done);
+    assert_eq!(fx.btrfs.0.borrow().deleted, ["pgdata", "main@c1"]);
+    assert!(!fx.layout().checkpoint_dir(PROJECT, "main", "c1").exists());
+    assert!(volume.join("_data/PG_VERSION").exists());
 }

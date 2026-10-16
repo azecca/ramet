@@ -522,8 +522,7 @@ fn execute(ctx: &Context, args: &Args, plan: &Plan, rollback: &mut Rollback<'_>)
     ));
 
     for volume in &plan.managed {
-        let destination = volumes_dir.join(volume);
-        create_dir_all(&destination)?;
+        let destination = ctx.subvolumes().prepare_volume(&volumes_dir.join(volume))?;
         let Some(source) = plan.sources.get(volume) else {
             ui.note(format!(
                 "volume `{volume}`: nothing to migrate (never created)"
